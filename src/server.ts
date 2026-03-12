@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { handleAdminRoute } from "./admin";
 
 const db = new Database("app.db");
 
@@ -178,6 +179,16 @@ const server = Bun.serve({
     }
 
     try {
+      // Admin routes
+      if (url.pathname.startsWith("/api/admin")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        if (session) {
+          const adminResponse = handleAdminRoute(req, url, session.userId);
+          if (adminResponse) return adminResponse;
+        }
+      }
+
       // Auth routes
       if (url.pathname === "/api/register" && method === "POST") {
         const { username, email, password } = await req.json();

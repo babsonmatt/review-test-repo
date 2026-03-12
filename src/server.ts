@@ -1,4 +1,11 @@
 import { Database } from "bun:sqlite";
+import { handleAdminRoute } from "./admin";
+import { initNotifications, handleNotificationRoute, createNotification, dispatchEvent } from "./notifications";
+import { initSearch, handleSearchRoute, logSearch } from "./search";
+import { initApiKeys, handleApiKeyRoute, authenticateApiKey, logApiKeyUsage } from "./api-keys";
+import { initWebhooks, handleWebhookRoute } from "./webhooks";
+import { initUploads, handleUploadRoute } from "./uploads";
+import { initMigrations, migrate, handlePasswordResetRoute } from "./migrations";
 
 const db = new Database("app.db");
 
@@ -164,6 +171,15 @@ function parsePagination(url: URL): { limit: number; offset: number } {
   return { limit, offset: (page - 1) * limit };
 }
 
+// Initialize new modules
+initNotifications(db);
+initSearch(db);
+initApiKeys(db);
+initWebhooks(db);
+initUploads(db);
+initMigrations(db);
+migrate(db);
+
 // Server
 const server = Bun.serve({
   port: 3000,
@@ -178,6 +194,81 @@ const server = Bun.serve({
     }
 
     try {
+      // API key authentication (alternative to Bearer token)
+      let apiKeyAuth: { userId: number; keyId: number; scopes: string[] } | null = null;
+      const apiKeyHeader = req.headers.get("x-api-key");
+      if (apiKeyHeader) {
+        apiKeyAuth = authenticateApiKey(apiKeyHeader);
+        if (apiKeyAuth) {
+          logApiKeyUsage(apiKeyAuth.keyId, url.pathname, method, 200, ip, req.headers.get("user-agent") || "");
+        }
+      }
+
+      // Serve uploaded files (no auth required)
+      if (url.pathname.startsWith("/uploads/")) {
+        const uploadResponse = handleUploadRoute(req, url, 0);
+        if (uploadResponse) return uploadResponse;
+      }
+
+      // Admin routes
+      if (url.pathname.startsWith("/api/admin")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        if (session) {
+          const adminResponse = handleAdminRoute(req, url, session.userId);
+          if (adminResponse) return adminResponse;
+        }
+      }
+
+      // Search routes (some don't need auth)
+      if (url.pathname.startsWith("/api/search")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        const searchResponse = handleSearchRoute(req, url, session?.userId || apiKeyAuth?.userId || null);
+        if (searchResponse) return searchResponse;
+      }
+
+      // Notification routes (auth required)
+      if (url.pathname.startsWith("/api/notifications")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        const userId = session?.userId || apiKeyAuth?.userId;
+        if (userId) {
+          const notifResponse = handleNotificationRoute(req, url, userId);
+          if (notifResponse) return notifResponse;
+        }
+      }
+
+      // API key management routes (auth required)
+      if (url.pathname.startsWith("/api/keys")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        if (session) {
+          const keyResponse = handleApiKeyRoute(req, url, session.userId);
+          if (keyResponse) return keyResponse;
+        }
+      }
+
+      // Webhook routes (auth required)
+      if (url.pathname.startsWith("/api/webhooks")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        if (session) {
+          const webhookResponse = handleWebhookRoute(req, url, session.userId);
+          if (webhookResponse) return webhookResponse;
+        }
+      }
+
+      // Upload routes (auth required except file serving)
+      if (url.pathname.startsWith("/api/uploads")) {
+        const token = req.headers.get("authorization")?.replace("Bearer ", "");
+        const session = token ? getSession(token) : null;
+        if (session) {
+          const uploadResponse = handleUploadRoute(req, url, session.userId);
+          if (uploadResponse) return uploadResponse;
+        }
+      }
+
       // Auth routes
       if (url.pathname === "/api/register" && method === "POST") {
         const { username, email, password } = await req.json();
@@ -221,6 +312,8 @@ const server = Bun.serve({
           return Response.json({ error: "Title and body required" }, { status: 400 });
         }
         const result = createPost.run(sanitizeHtml(title), sanitizeHtml(body), userId);
+        // Fire webhook + notification
+        dispatchEvent("post.created", { post_id: result.lastInsertRowid, author_id: userId, title });
         return Response.json({ id: result.lastInsertRowid }, { status: 201 });
       }
 
@@ -275,6 +368,12 @@ const server = Bun.serve({
             return Response.json({ error: "Body required" }, { status: 400 });
           }
           const result = createComment.run(sanitizeHtml(body), postId, userId);
+          // Notify post author
+          const post = getPost.get(postId) as any;
+          if (post && post.author_id !== userId) {
+            createNotification(post.author_id, "comment", "New comment on your post", `Someone commented on "${post.title}"`, { post_id: postId, comment_id: result.lastInsertRowid });
+          }
+          dispatchEvent("comment.created", { comment_id: result.lastInsertRowid, post_id: postId, author_id: userId });
           return Response.json({ id: result.lastInsertRowid }, { status: 201 });
         }
       }
@@ -285,6 +384,12 @@ const server = Bun.serve({
         const commentId = parseInt(commentMatch[1]);
         deleteComment.run(commentId);
         return Response.json({ ok: true });
+      }
+
+      // Password reset routes (no auth required)
+      if (url.pathname === "/api/forgot-password" || url.pathname === "/api/reset-password") {
+        const resetResponse = handlePasswordResetRoute(req, url, db);
+        if (resetResponse) return resetResponse;
       }
 
       // User profile
@@ -307,4 +412,4 @@ const server = Bun.serve({
 
 console.log(`Server running on http://localhost:${server.port}`);
 
-export { db, hashPassword, verifyPassword, validateEmail, validateUsername, sanitizeHtml };
+export { db, hashPassword, verifyPassword, validateEmail, validateUsername, sanitizeHtml, getSession, createSession };

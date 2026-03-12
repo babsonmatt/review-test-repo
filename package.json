@@ -1,0 +1,10 @@
+{
+  "name": "review-test-repo",
+  "version": "1.0.0",
+  "description": "Test repo for PR review agent experiments",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "test": "bun test"
+  }
+}
